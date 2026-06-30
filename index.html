@@ -1,0 +1,206 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>BLM lands (SMA) on OSM</title>
+  <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" integrity="sha256-p4NxAoJBhIIN+hmNHrzRCf9tD/miZyoHS5obTRR9BMY=" crossorigin="" />
+  <style>
+    * { box-sizing: border-box; }
+    html, body { height: 100%; margin: 0; font-family: system-ui, sans-serif; }
+    #map { height: 100%; width: 100%; }
+    .topbar {
+      position: absolute;
+      z-index: 1000;
+      top: 12px;
+      left: 52px;
+      right: 12px;
+      max-width: 22rem;
+      background: rgba(255, 255, 255, 0.94);
+      border-radius: 8px;
+      padding: 10px 14px;
+      box-shadow: 0 1px 4px rgba(0, 0, 0, 0.2);
+    }
+    .topbar h1 {
+      margin: 0 0 8px;
+      font-size: 1rem;
+      font-weight: 600;
+    }
+    .topbar label {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      cursor: pointer;
+      font-size: 0.9rem;
+    }
+    .topbar p {
+      margin: 8px 0 0;
+      font-size: 0.72rem;
+      color: #444;
+      line-height: 1.35;
+    }
+    #zoom-hint {
+      margin: 6px 0 0;
+      font-size: 0.72rem;
+      color: #7a3d00;
+      font-weight: 500;
+      display: none;
+    }
+    #zoom-hint.visible {
+      display: block;
+    }
+  </style>
+</head>
+<body>
+  <div class="topbar">
+    <h1>US map — BLM surface jurisdiction</h1>
+    <label>
+      <input type="checkbox" id="toggle-blm" checked />
+      Show BLM layer
+    </label>
+    <p>
+      Polygons from BLM National Surface Management Agency (SMA), layer “Bureau of Land Management (BLM)”.
+      The layer loads only after you zoom in a bit, and shapes simplify when zoomed out so panning stays responsive.
+      Serve from <code>http://127.0.0.1</code> (not <code>file://</code>) so the BLM API allows CORS.
+    </p>
+    <p id="zoom-hint" role="status"></p>
+  </div>
+  <div id="map" role="application" aria-label="Map of the United States"></div>
+
+  <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js" integrity="sha256-20nQCchB9co0qIjJZRGuk2/Z9VM+kNiyxNV1lvTlZBo=" crossorigin=""></script>
+  <script src="https://unpkg.com/esri-leaflet@3.0.12"></script>
+  <script>
+    const map = L.map('map', {
+      center: [39.8283, -98.5795],
+      zoom: 5,
+      minZoom: 3,
+      maxZoom: 16,
+    });
+
+    L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', {
+      maxZoom: 19,
+      attribution: '&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a>',
+    }).addTo(map);
+
+    const blmUrl =
+      'https://gis.blm.gov/arcgis/rest/services/lands/BLM_Natl_SMA_Cached_without_PriUnk/MapServer/21';
+
+    /** Below this zoom the layer skips network + rendering (too much geometry for one view). */
+    const BLM_MIN_ZOOM = 5;
+
+    /**
+     * Coarser simplification when zoomed out = fewer vertices per tile and faster pan/zoom.
+     * Tier changes trigger a debounced refresh so geometry matches the current zoom.
+     */
+    function blmSimplifyTier(z) {
+      if (z <= 6) return { tier: 0, simplifyFactor: 2.8, precision: 3 };
+      if (z <= 9) return { tier: 1, simplifyFactor: 1.35, precision: 4 };
+      if (z <= 12) return { tier: 2, simplifyFactor: 0.65, precision: 5 };
+      return { tier: 3, simplifyFactor: 0.32, precision: 6 };
+    }
+
+    const vectorRenderer =
+      typeof L.canvas === 'function'
+        ? L.canvas({ padding: 0.5 })
+        : undefined;
+
+    let activeSimplifyTier = -1;
+    let simplifyRefreshTimer;
+
+    function getBlmPathStyle() {
+      const z = map.getZoom();
+      return {
+        color: '#8c4a00',
+        weight: z <= 8 ? 0.6 : 1,
+        fillColor: '#d4a017',
+        fillOpacity: z <= 7 ? 0.22 : 0.28,
+      };
+    }
+
+    const blmLayer = L.esri.featureLayer({
+      url: blmUrl,
+      minZoom: BLM_MIN_ZOOM,
+      maxZoom: 16,
+      cacheLayers: false,
+      ...(vectorRenderer ? { renderer: vectorRenderer } : {}),
+      ...(() => {
+        const c = blmSimplifyTier(Math.max(map.getZoom(), BLM_MIN_ZOOM));
+        activeSimplifyTier = c.tier;
+        return { simplifyFactor: c.simplifyFactor, precision: c.precision };
+      })(),
+      fields: ['OBJECTID', 'ADMIN_UNIT_NAME', 'ADMIN_UNIT_TYPE', 'ADMIN_ST'],
+      style: function () {
+        return getBlmPathStyle();
+      },
+    });
+
+    blmLayer.bindPopup(function (layer) {
+      const p = layer.feature.properties;
+      const name = p.ADMIN_UNIT_NAME || 'BLM unit';
+      const type = p.ADMIN_UNIT_TYPE ? `<br/><span style="color:#555">${p.ADMIN_UNIT_TYPE}</span>` : '';
+      const st = p.ADMIN_ST ? `<br/>${p.ADMIN_ST}` : '';
+      return `<strong>${name}</strong>${type}${st}`;
+    });
+
+    const zoomHint = document.getElementById('zoom-hint');
+    const toggle = document.getElementById('toggle-blm');
+
+    function updateZoomHint() {
+      const z = map.getZoom();
+      const on = toggle.checked && map.hasLayer(blmLayer);
+      if (on && z < BLM_MIN_ZOOM) {
+        zoomHint.textContent =
+          'Zoom in (BLM loads at zoom ' + BLM_MIN_ZOOM + '+) — current zoom: ' + z;
+        zoomHint.classList.add('visible');
+      } else {
+        zoomHint.classList.remove('visible');
+      }
+    }
+
+    function scheduleSimplifyRefresh() {
+      clearTimeout(simplifyRefreshTimer);
+      simplifyRefreshTimer = setTimeout(function () {
+        if (!map.hasLayer(blmLayer)) return;
+        const z = map.getZoom();
+        if (z < BLM_MIN_ZOOM) return;
+        const cfg = blmSimplifyTier(z);
+        if (cfg.tier === activeSimplifyTier) return;
+        activeSimplifyTier = cfg.tier;
+        blmLayer.options.simplifyFactor = cfg.simplifyFactor;
+        blmLayer.options.precision = cfg.precision;
+        blmLayer.refresh();
+      }, 320);
+    }
+
+    map.on('zoomend', function () {
+      const z = map.getZoom();
+      if (z < BLM_MIN_ZOOM) {
+        activeSimplifyTier = -1;
+      }
+      updateZoomHint();
+      scheduleSimplifyRefresh();
+      if (map.hasLayer(blmLayer) && z >= BLM_MIN_ZOOM) {
+        blmLayer.setStyle(function () {
+          return getBlmPathStyle();
+        });
+      }
+    });
+
+    toggle.addEventListener('change', function () {
+      if (this.checked) {
+        blmLayer.addTo(map);
+      } else {
+        map.removeLayer(blmLayer);
+      }
+      updateZoomHint();
+    });
+
+    blmLayer.addTo(map);
+    updateZoomHint();
+
+    map.attributionControl.addAttribution(
+      'BLM SMA: <a href="https://gis.blm.gov/arcgis/rest/services/lands/BLM_Natl_SMA_Cached_without_PriUnk/MapServer" rel="noopener">BLM EGIS</a>'
+    );
+  </script>
+</body>
+</html>
